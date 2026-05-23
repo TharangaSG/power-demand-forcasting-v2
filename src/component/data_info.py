@@ -15,6 +15,8 @@ import tqdm
 from datetime import datetime
 from typing import Tuple
 
+from utils.processing_engine import resolve_processing_engine
+
 
 
 def download_one_electricity_raw_data(year: int, month: int, day: int) -> pd.DataFrame:
@@ -149,11 +151,97 @@ def load_daily_electricity_data(start_date, end_date) -> pd.DataFrame:
 # Make sure all required weather variables are listed here
 # The order of variables in hourly or daily is important to assign them correctly below
 
-def download_and_load_weather_data(start_date, end_date):
+def _normalize_weather_date_range(start_date, end_date) -> Tuple[datetime, datetime]:
     if isinstance(start_date, str):
         start_date = datetime.strptime(start_date, "%Y-%m-%d")
     if isinstance(end_date, str):
         end_date = datetime.strptime(end_date, "%Y-%m-%d")
+    return start_date, end_date
+
+
+def _load_all_local_weather_data() -> pd.DataFrame:
+    weather_frames = []
+    for file_path in sorted(RAW_DATA_weather_DIR.glob("weather_data_*.csv")):
+        try:
+            df = pd.read_csv(file_path)
+        except Exception as e:
+            print(f"Skipping unreadable weather file {file_path}: {e}")
+            continue
+
+        if {'date', 'temperature_2m'}.issubset(df.columns):
+            df = df[['date', 'temperature_2m']].copy()
+            df['date'] = pd.to_datetime(df['date'], utc=True)
+            weather_frames.append(df)
+
+    if not weather_frames:
+        return pd.DataFrame(columns=['date', 'temperature_2m'])
+
+    weather_df = pd.concat(weather_frames, ignore_index=True)
+    weather_df.dropna(subset=['date', 'temperature_2m'], inplace=True)
+    weather_df.sort_values('date', inplace=True)
+    weather_df.drop_duplicates(subset=['date'], keep='last', inplace=True)
+    weather_df.reset_index(drop=True, inplace=True)
+    return weather_df
+
+
+def _build_weather_from_local_history(start_date, end_date) -> pd.DataFrame:
+    all_local_weather = _load_all_local_weather_data()
+    if all_local_weather.empty:
+        return pd.DataFrame()
+
+    full_index = pd.DataFrame({
+        'date': pd.date_range(
+            start=pd.to_datetime(start_date, utc=True),
+            end=pd.to_datetime(end_date, utc=True) + timedelta(days=1) - timedelta(hours=1),
+            freq='h',
+            tz='UTC'
+        )
+    })
+    weather_df = full_index.merge(all_local_weather, on='date', how='left')
+
+    # Fill missing hours using historical month/day/hour medians from local weather snapshots.
+    history = all_local_weather.copy()
+    history['month'] = history['date'].dt.month
+    history['day'] = history['date'].dt.day
+    history['hour'] = history['date'].dt.hour
+    climatology = history.groupby(['month', 'day', 'hour'])['temperature_2m'].median().reset_index()
+
+    weather_df['month'] = weather_df['date'].dt.month
+    weather_df['day'] = weather_df['date'].dt.day
+    weather_df['hour'] = weather_df['date'].dt.hour
+    weather_df = weather_df.merge(
+        climatology,
+        on=['month', 'day', 'hour'],
+        how='left',
+        suffixes=('', '_climatology')
+    )
+    weather_df['temperature_2m'] = weather_df['temperature_2m'].fillna(weather_df['temperature_2m_climatology'])
+
+    hour_medians = history.groupby('hour')['temperature_2m'].median()
+    weather_df['temperature_2m'] = weather_df['temperature_2m'].fillna(weather_df['hour'].map(hour_medians))
+    weather_df['temperature_2m'] = weather_df['temperature_2m'].fillna(history['temperature_2m'].median())
+
+    missing_after_fill = weather_df['temperature_2m'].isna().sum()
+    if missing_after_fill:
+        print(f"Warning: {missing_after_fill} weather rows are still missing after local fallback.")
+
+    return weather_df[['date', 'temperature_2m']]
+
+
+def download_and_load_weather_data(start_date, end_date):
+    start_date, end_date = _normalize_weather_date_range(start_date, end_date)
+
+    # Prefer local weather snapshots first so the pipeline works without network access.
+    local_weather = _build_weather_from_local_history(start_date, end_date)
+    if not local_weather.empty:
+        expected_rows = len(local_weather)
+        actual_rows = local_weather['temperature_2m'].notna().sum()
+        if actual_rows == expected_rows:
+            print(
+                f"Loaded weather data for {start_date:%Y-%m-%d} to {end_date:%Y-%m-%d} "
+                f"from local cache/history ({actual_rows} hourly rows)."
+            )
+            return local_weather
 
     cache_session = requests_cache.CachedSession('.cache', expire_after=-1)
     retry_session = retry(cache_session, retries=5, backoff_factor=0.2)
@@ -200,14 +288,34 @@ def download_and_load_weather_data(start_date, end_date):
         return hourly_dataframe
     except Exception as e:
         print(f"Error downloading weather data: {e}")
+        if not local_weather.empty:
+            print("Falling back to local weather history because the Open-Meteo request failed.")
+            return local_weather
         return pd.DataFrame()
 
 
 
-def load_full_data(start_date, end_date):
-    df1=load_daily_electricity_data(start_date, end_date)
-    df2=download_and_load_weather_data(start_date, end_date)
-    full_date=pd.merge(df1,df2, on="date", how="inner")
+def load_full_data(start_date, end_date, processing_engine: str | None = None):
+    df1 = load_daily_electricity_data(start_date, end_date)
+    df2 = download_and_load_weather_data(start_date, end_date)
+    engine = resolve_processing_engine(processing_engine)
+
+    if engine == "pyspark":
+        try:
+            from pyspark.sql import functions as F
+            from utils.spark_session import get_or_create_spark_session, stop_spark_session
+
+            spark = get_or_create_spark_session(app_name="PowerDemandLoadFullData")
+            spark_df1 = spark.createDataFrame(df1)
+            spark_df2 = spark.createDataFrame(df2)
+            full_df = spark_df1.join(spark_df2, on="date", how="inner").orderBy("sub_region_code", "date")
+            result = full_df.toPandas()
+            stop_spark_session(spark)
+            return result
+        except Exception as e:
+            print(f"PySpark merge failed, falling back to pandas: {e}")
+
+    full_date = pd.merge(df1, df2, on="date", how="inner")
     return full_date
 
 def get_cutoff_indices_features_and_target(
@@ -318,18 +426,29 @@ def train_test_split(
     return X_train, y_train, X_test, y_test
 
 
-def fetch_demand_values_from_data_warehouse(from_date: datetime, to_date: datetime) -> pd.DataFrame:
+def fetch_demand_values_from_data_warehouse(
+    from_date: datetime,
+    to_date: datetime,
+    processing_engine: str | None = None,
+) -> pd.DataFrame:
     """
     Simulate production data by sampling historical data from 52 weeks ago (i.e. 1 year),
     adjusted to use a load_full_data function that takes full start_date and end_date as input.
     """
+    from_date = pd.to_datetime(from_date, utc=True)
+    to_date = pd.to_datetime(to_date, utc=True)
+
     # Calculate historical date range (1 year back)
     from_date_ = from_date - timedelta(days=7*52)
     to_date_ = to_date - timedelta(days=7*52)
     print(f'Fetching demand values from {from_date} to {to_date}')
 
     # Load data for the historical range using start_date and end_date
-    demand_values = load_full_data(from_date_, to_date_)
+    demand_values = load_full_data(from_date_, to_date_, processing_engine=processing_engine)
+    if demand_values.empty:
+        return demand_values
+
+    demand_values['date'] = pd.to_datetime(demand_values['date'], utc=True)
 
     # Ensure the data is within the range (optional redundant check)
     demand_values = demand_values[(demand_values.date >= from_date_) & (demand_values.date < to_date_)]
@@ -341,4 +460,3 @@ def fetch_demand_values_from_data_warehouse(from_date: datetime, to_date: dateti
     demand_values.sort_values(by=['sub_region_code', 'date'], inplace=True)
 
     return demand_values
-

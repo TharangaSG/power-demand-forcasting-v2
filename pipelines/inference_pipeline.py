@@ -16,8 +16,9 @@ import numpy as np
 # Add project root to path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import src.component.feature_group_config as config
-from utils.config import get_mlflow_config, get_db_config
+from utils.config import load_config
+from utils.processing_engine import resolve_processing_engine
+from utils.spark_session import get_or_create_spark_session, stop_spark_session
 from utils.mlflow_utils import MLflowTracker
 from utils.db_manager import create_db_manager
 from src.paths import TRANSFORMED_DATA_DIR, MODELS_DIR
@@ -25,27 +26,65 @@ from src.logger import get_logger
 
 logger = get_logger('inference_pipeline')
 
-def load_batch_of_features_local(current_date: pd.Timestamp) -> pd.DataFrame:
+_conf = load_config()
+N_FEATURES = _conf.get('data', {}).get('n_features', 672)
+INFERENCE_ENGINE = _conf.get('processing', {}).get('inference_engine', 'auto')
+
+def load_batch_of_features_local(current_date: pd.Timestamp, processing_engine: str | None = None) -> pd.DataFrame:
     """Fetches and prepares the sliding window features up to current_date for batch inference."""
+    current_date = pd.to_datetime(current_date, utc=True)
+    engine = resolve_processing_engine(processing_engine or INFERENCE_ENGINE)
     logger.info(f"Preparing batch features locally for target prediction date: {current_date}")
+    logger.info("Selected inference processing engine: %s", engine)
     
     input_file = TRANSFORMED_DATA_DIR / 'electricity_demand.parquet'
     if not input_file.exists():
         raise FileNotFoundError(f"Processed data file not found at {input_file}. Run data pipeline first.")
         
-    ts_data = pd.read_parquet(input_file)
+    if engine == "pyspark":
+        try:
+            from pyspark.sql import functions as F
+
+            spark = get_or_create_spark_session(app_name="PowerDemandInferencePipeline")
+            spark_df = spark.read.parquet(str(input_file))
+            spark_df = (
+                spark_df
+                .withColumn("date", F.to_timestamp("date"))
+                .orderBy("sub_region_code", "date")
+            )
+            ts_data = spark_df.toPandas()
+            stop_spark_session(spark)
+        except Exception as e:
+            logger.warning("PySpark inference loading failed, falling back to pandas: %s", e)
+            ts_data = pd.read_parquet(input_file)
+    else:
+        ts_data = pd.read_parquet(input_file)
+
     ts_data['date'] = pd.to_datetime(ts_data['date'], utc=True)
+    ts_data.sort_values(by=['sub_region_code', 'date'], inplace=True)
     
     # We need the last 28 days of hourly reading prior to current_date
-    fetch_to = pd.to_datetime(current_date - timedelta(hours=1), utc=True)
-    fetch_from = pd.to_datetime(current_date - timedelta(days=28), utc=True)
+    fetch_to = current_date - timedelta(hours=1)
+    fetch_from = current_date - timedelta(days=28)
     
-    ts_data = ts_data[ts_data['date'].between(fetch_from, fetch_to)]
-    ts_data.sort_values(by=['sub_region_code', 'date'], inplace=True)
+    filtered = ts_data[ts_data['date'].between(fetch_from, fetch_to)]
+    if filtered.empty:
+        latest_available = ts_data['date'].max()
+        fetch_to = latest_available
+        fetch_from = latest_available - timedelta(days=28)
+        logger.warning(
+            "No transformed rows found for requested inference window ending at %s. "
+            "Falling back to latest available window ending at %s.",
+            current_date,
+            latest_available,
+        )
+        filtered = ts_data[ts_data['date'].between(fetch_from, fetch_to)]
+
+    ts_data = filtered.copy()
     
     # Verify sub-regions have enough records (672 hourly values)
     counts = ts_data.groupby('sub_region_code').size()
-    valid_regions = counts[counts == config.N_FEATURES].index
+    valid_regions = counts[counts == N_FEATURES].index
     
     if len(valid_regions) == 0:
         logger.warning("No sub-regions have complete 28-day history. Using all available regions and bootstrapping missing hours.")
@@ -59,11 +98,11 @@ def load_batch_of_features_local(current_date: pd.Timestamp) -> pd.DataFrame:
     
     for loc_id in location_ids:
         df_loc = ts_data[ts_data.sub_region_code == loc_id].sort_values(by='date')
-        demands = df_loc['demand'].values
+        demands = df_loc['demand'].values[-N_FEATURES:]
         
         # Bootstrap if counts are incomplete
-        if len(demands) < config.N_FEATURES:
-            missing_hours = config.N_FEATURES - len(demands)
+        if len(demands) < N_FEATURES:
+            missing_hours = N_FEATURES - len(demands)
             demands = np.pad(demands, (missing_hours, 0), mode='edge')
             
         x.append(demands)
@@ -71,7 +110,7 @@ def load_batch_of_features_local(current_date: pd.Timestamp) -> pd.DataFrame:
         
     features = pd.DataFrame(
         np.array(x, dtype=np.float32),
-        columns=[f'demand_previous_{i+1}_hour' for i in reversed(range(config.N_FEATURES))]
+        columns=[f'demand_previous_{i+1}_hour' for i in reversed(range(N_FEATURES))]
     )
     features['temperature_2m'] = temperature_values
     features['date'] = current_date
@@ -150,8 +189,8 @@ if __name__ == '__main__':
     args = parser.parse_args()
     
     if args.datetime:
-        current_date = pd.to_datetime(args.datetime)
+        current_date = pd.to_datetime(args.datetime, utc=True)
     else:
-        current_date = pd.to_datetime(datetime.utcnow()).floor('H')
+        current_date = pd.to_datetime(datetime.utcnow(), utc=True).floor('h')
         
     run_inference(current_date)

@@ -12,6 +12,7 @@ import numpy as np
 import optuna
 import pandas as pd
 from datetime import datetime, timedelta
+from pathlib import Path
 from sklearn.metrics import mean_absolute_error
 from sklearn.model_selection import KFold
 
@@ -30,39 +31,96 @@ logger = get_logger('training_pipeline')
 # Load configs from config.yaml to replace Hopsworks dependencies
 _conf = load_config()
 N_FEATURES = _conf.get('data', {}).get('n_features', 672)
+STEP_SIZE = _conf.get('data', {}).get('step_size', 24)
 N_HYPERPARAMETER_SEARCH_TRIALS = _conf.get('training', {}).get('hyperparameter_tuning', {}).get('n_trials', 5)
 MAX_MAE = _conf.get('model_validation', {}).get('performance_thresholds', {}).get('mae', 300.0)
 
 
+def infer_latest_raw_snapshot_date() -> pd.Timestamp | None:
+    """Infer the newest locally available raw electricity snapshot date from file names."""
+    raw_dir = TRANSFORMED_DATA_DIR.parent / 'raw' / 'electricity_raw_data'
+    snapshots = sorted(raw_dir.glob('hourly_demand_*.json'))
+    if not snapshots:
+        return None
+
+    latest_file = snapshots[-1]
+    date_str = latest_file.stem.removeprefix('hourly_demand_')
+    return pd.to_datetime(date_str, utc=True)
+
+
+def ensure_transformed_data_exists() -> Path:
+    """Create transformed training data on demand when the parquet is missing."""
+    input_file = TRANSFORMED_DATA_DIR / 'electricity_demand.parquet'
+    if input_file.exists():
+        return input_file
+
+    latest_snapshot_date = infer_latest_raw_snapshot_date()
+    if latest_snapshot_date is None:
+        raise FileNotFoundError(
+            'No transformed data or local raw electricity snapshots were found. '
+            'Populate data/raw/electricity_raw_data or run the data pipeline first.'
+        )
+
+    logger.warning(
+        'Transformed data missing at %s. Building it from the latest local raw snapshot dated %s.',
+        input_file,
+        latest_snapshot_date.date(),
+    )
+    from pipelines.data_pipeline import run as run_data_pipeline
+    run_data_pipeline(latest_snapshot_date.to_pydatetime())
+
+    if not input_file.exists():
+        raise FileNotFoundError(
+            f"Transformed data was still not created at {input_file} after running the data pipeline."
+        )
+
+    return input_file
+
+
 def fetch_features_and_targets_local(
-    from_date: pd.Timestamp,
-    to_date: pd.Timestamp,
+    from_date: pd.Timestamp | None,
+    to_date: pd.Timestamp | None,
     step_size: int,
 ) -> pd.DataFrame:
     """Loads transformed parquet files from local storage and converts into features and target sequences."""
     logger.info('Fetching features and targets from local transformed storage...')
-    input_file = TRANSFORMED_DATA_DIR / 'electricity_demand.parquet'
-    
-    if not input_file.exists():
-        raise FileNotFoundError(f"Transformed data not found at {input_file}. Please run the data pipeline first.")
-        
+    input_file = ensure_transformed_data_exists()
+
     ts_data = pd.read_parquet(input_file)
     ts_data['date'] = pd.to_datetime(ts_data['date'], utc=True)
-    
-    # Filter by date range
-    ts_data = ts_data[ts_data['date'].between(from_date, to_date)]
     ts_data.sort_values(by=['sub_region_code', 'date'], inplace=True)
-    
+
+    # Filter by date range
+    if from_date is not None and to_date is not None:
+        filtered = ts_data[ts_data['date'].between(from_date, to_date)]
+        if filtered.empty:
+            logger.warning(
+                'No transformed rows found between %s and %s. Falling back to the full available dataset '
+                'spanning %s to %s.',
+                from_date,
+                to_date,
+                ts_data['date'].min(),
+                ts_data['date'].max(),
+            )
+        else:
+            ts_data = filtered
+
     # Ensure correct columns before feature extraction
     ts_data = ts_data[['date', 'demand', 'sub_region_code', 'temperature_2m']]
-    
-    logger.info(f"Extracting sliding window sequences (N_FEATURES={config.N_FEATURES}, step_size={step_size})...")
+
+    logger.info(f"Extracting sliding window sequences (N_FEATURES={N_FEATURES}, step_size={step_size})...")
     features, targets = transform_ts_data_into_features_and_target(
         ts_data,
-        input_seq_len=config.N_FEATURES,
+        input_seq_len=N_FEATURES,
         step_size=step_size
     )
-    
+
+    if features.empty or targets.empty:
+        raise ValueError(
+            'Feature generation produced no training rows. Ensure the transformed dataset contains '
+            f'more than {N_FEATURES} hourly records per sub-region.'
+        )
+
     features_and_target = features.copy()
     features_and_target['target_demand_values_next_hour'] = targets
     return features_and_target
@@ -71,9 +129,31 @@ def split_data(
     features_and_target: pd.DataFrame,
     cutoff_date: pd.Timestamp,
 ):
+    if len(features_and_target) < 2:
+        raise ValueError('Need at least 2 feature rows to perform a train/test split.')
+
     X_train, y_train, X_test, y_test = train_test_split(
         features_and_target, cutoff_date, target_column_name='target_demand_values_next_hour'
     )
+
+    if X_train.empty or X_test.empty:
+        logger.warning(
+            'Date-based split at %s produced train=%s and test=%s rows. Falling back to an 80/20 chronological split.',
+            cutoff_date,
+            len(X_train),
+            len(X_test),
+        )
+        ordered = features_and_target.sort_values('date').reset_index(drop=True)
+        split_idx = max(1, int(len(ordered) * 0.8))
+        split_idx = min(split_idx, len(ordered) - 1)
+
+        train_data = ordered.iloc[:split_idx].copy()
+        test_data = ordered.iloc[split_idx:].copy()
+        X_train = train_data.drop(columns=['target_demand_values_next_hour'])
+        y_train = train_data['target_demand_values_next_hour']
+        X_test = test_data.drop(columns=['target_demand_values_next_hour'])
+        y_test = test_data['target_demand_values_next_hour']
+
     logger.info(f"X_train shape: {X_train.shape}")
     logger.info(f"y_train shape: {y_train.shape}")
     logger.info(f"X_test shape: {X_test.shape}")
@@ -86,6 +166,13 @@ def find_best_hyperparameters(
     n_trials: int = 5,
 ) -> dict:
     """Uses Optuna to find the best hyperparameters using time-series cross-validation."""
+    if len(X_train) < 2:
+        raise ValueError('Need at least 2 training rows to tune hyperparameters.')
+
+    n_splits = min(3, len(X_train))
+    if n_splits < 2:
+        raise ValueError('Unable to create at least 2 cross-validation folds for hyperparameter tuning.')
+
     logger.info(f"Starting Optuna search with {n_trials} trials...")
     
     def objective(trial: optuna.trial.Trial) -> float:
@@ -99,7 +186,7 @@ def find_best_hyperparameters(
             'min_child_samples': trial.suggest_int('min_child_samples', 5, 50),
         }
         
-        tss = KFold(n_splits=3)
+        tss = KFold(n_splits=n_splits)
         scores = []
         for train_index, val_index in tss.split(X_train):
             X_train_, X_val_ = X_train.iloc[train_index, :], X_train.iloc[val_index, :]
@@ -128,12 +215,14 @@ def load_features_and_target(use_cache: bool = True) -> pd.DataFrame:
         logger.info(f"Loading features and targets from cache file: {cache_file}")
         features_and_target = pd.read_parquet(cache_file)
     else:
-        # Load last 1 year of data for training
-        to_date = pd.to_datetime(datetime.utcnow(), utc=True)
-        from_date = to_date - timedelta(days=365)
+        transformed_file = ensure_transformed_data_exists()
+        ts_index = pd.read_parquet(transformed_file, columns=['date'])
+        ts_index['date'] = pd.to_datetime(ts_index['date'], utc=True)
+        to_date = ts_index['date'].max()
+        from_date = max(ts_index['date'].min(), to_date - timedelta(days=365))
         
         features_and_target = fetch_features_and_targets_local(
-            from_date, to_date, step_size=24
+            from_date, to_date, step_size=STEP_SIZE
         )
         
         try:
@@ -161,7 +250,7 @@ def train(use_cache: bool = True):
         
         # 2. Train-test split
         # We reserve the last 28 days as test set
-        cutoff_date = pd.to_datetime(datetime.utcnow() - timedelta(days=28), utc=True)
+        cutoff_date = features_and_target['date'].max() - timedelta(days=28)
         logger.info(f"Splitting data with cutoff date: {cutoff_date}")
         X_train, y_train, X_test, y_test = split_data(features_and_target, cutoff_date)
         
@@ -171,14 +260,14 @@ def train(use_cache: bool = True):
             'train_rows': len(X_train),
             'test_rows': len(X_test),
             'num_regions': len(features_and_target['sub_region_code'].unique()),
-            'step_size': 24,
-            'n_features': config.N_FEATURES,
+            'step_size': STEP_SIZE,
+            'n_features': N_FEATURES,
             'cutoff_date': cutoff_date
         })
         
         # 3. Hyperparameter search using Optuna
         best_params = find_best_hyperparameters(
-            X_train, y_train, n_trials=config.N_HYPERPARAMETER_SEARCH_TRIALS
+            X_train, y_train, n_trials=N_HYPERPARAMETER_SEARCH_TRIALS
         )
         
         # 4. Train final model using best parameters
@@ -196,8 +285,8 @@ def train(use_cache: bool = True):
         tracker.log_training_metrics(pipeline, metrics, best_params)
         
         # 6. Save model locally and push to registry if model passes performance gates
-        logger.info(f"Checking model performance threshold (Max MAE Gate={config.MAX_MAE})...")
-        if test_mae < config.MAX_MAE:
+        logger.info(f"Checking model performance threshold (Max MAE Gate={MAX_MAE})...")
+        if test_mae < MAX_MAE:
             # Save local pickle file
             local_model_path = MODELS_DIR / 'model.pkl'
             logger.info(f"Saving model to local file: {local_model_path}")

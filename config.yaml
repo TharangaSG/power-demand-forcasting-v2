@@ -1,9 +1,9 @@
 # Processing Engine Configuration
 processing:
-  default_engine: "pandas"
-  data_processing_engine: "pandas"
+  default_engine: "auto"
+  data_processing_engine: "auto"
   model_training_engine: "sklearn"
-  inference_engine: "pandas"
+  inference_engine: "auto"
 
 # AWS S3 Configuration (optional, env variables)
 aws:
