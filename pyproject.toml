@@ -20,7 +20,7 @@ dependencies = [
     "seaborn>=0.13.2",
     "matplotlib>=3.10.0",
     "tqdm>=4.67.1",
-    "scikit-learn==1.5.2",
+    "scikit-learn==1.7.2",
     "pyarrow<15.0",
     "xgboost>=1.7.6",
     "lightgbm>=4.5.0",
