@@ -1,0 +1,31 @@
+FROM python:3.10-slim
+
+LABEL maintainer="tharangasg.20@gmail.com"
+LABEL description="Base Image for Power Demand ML Pipeline"
+
+# Install build dependencies for confluent-kafka and other C extensions
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc \
+    g++ \
+    curl \
+    make \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Copy dependency configs
+COPY pyproject.toml .
+
+# Install dependencies using pip (in modern PEP 517 standard)
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir .
+
+# Copy project directories
+COPY src/ ./src/
+COPY utils/ ./utils/
+COPY pipelines/ ./pipelines/
+COPY config.yaml .
+
+# Set python path
+ENV PYTHONPATH=/app
+ENV PYTHONUNBUFFERED=1

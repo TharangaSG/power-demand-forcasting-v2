@@ -1,0 +1,123 @@
+# Processing Engine Configuration
+processing:
+  default_engine: "pandas"
+  data_processing_engine: "pandas"
+  model_training_engine: "sklearn"
+  inference_engine: "pandas"
+
+# AWS S3 Configuration (optional, env variables)
+aws:
+  region: "${AWS_DEFAULT_REGION}"
+  s3_bucket: "${S3_BUCKET}"
+  force_s3_io: false  # Local storage by default
+
+# MLflow Configuration
+mlflow:
+  local_tracking_uri: "http://localhost:5001"
+  docker_tracking_uri: "http://mlflow-tracking:5001"
+  experiment_name: "Power Demand Forecasting"
+  model_registry_name: "power_demand_model"
+  artifact_path: "model"
+  run_name_prefix: "power_demand_run"
+  tags:
+    project: "power_demand_forecasting"
+    team: "ml_engineering"
+    environment: "development"
+  autolog: true
+
+# Data Configuration
+data:
+  raw_data_file: "electricity_demand.parquet"
+  s3_bucket: "${S3_BUCKET}"
+  s3_prefix: "data/raw"
+  eia_api_key: "dqRq8VpXSoyUrCbrPhuYFxGl6Rul9kmVcRshZ98c"
+  step_size: 24
+  n_features: 672  # 24 * 28 hours (4 weeks)
+
+data_paths:
+  processed_dir: "data/processed"
+  artifacts_dir: "artifacts"
+  models_dir: "models"
+  logs_dir: "logs"
+  reports_dir: "reports"
+
+columns:
+  target: "target_demand_next_hour"
+  features:
+    - "temperature_2m"
+    - "sub_region_code"
+  critical_columns:
+    - "date"
+    - "demand"
+    - "sub_region_code"
+    - "temperature_2m"
+
+# Training configuration
+training:
+  default_model_type: "lightgbm"
+  cv_folds: 3
+  random_state: 42
+  early_stopping_patience: 10
+  hyperparameter_tuning:
+    enabled: true
+    n_trials: 5
+  lgbm_params:
+    metric: "mae"
+    verbose: -1
+
+# Kafka Configuration
+kafka:
+  topics:
+    power_demand_events: "power-demand-events"
+    power_demand_predictions: "power-demand-predictions"
+  consumer:
+    group_id: "power-demand-inference-group"
+    batch_size: 100
+    timeout_seconds: 10
+    auto_offset_reset: "earliest"
+    enable_auto_commit: true
+  producer:
+    compression_type: "gzip"
+    acks: "all"
+    retries: 3
+
+# Database Configuration (PostgreSQL/SQLite)
+db:
+  sqlite_path: "data/local.db"
+  use_sqlite_fallback: true
+  rds:
+    host: "${RDS_HOST}"
+    port: 5432
+    database: "${RDS_DB_NAME}"
+    username: "${RDS_USERNAME}"
+    password: "${RDS_PASSWORD}"
+    sslmode: "require"
+
+# Data Validation Configuration
+validation:
+  data_quality:
+    min_rows: 100
+    min_columns: 4
+    max_missing_percentage: 5.0
+  value_ranges:
+    demand:
+      min: 0.0
+      max: 100000.0
+    temperature_2m:
+      min: -50.0
+      max: 60.0
+    sub_region_code:
+      min: 0
+      max: 100
+  drift_detection:
+    enabled: true
+    method: "kolmogorov_smirnov"
+    significance_level: 0.05
+    columns_to_check:
+      - "demand"
+      - "temperature_2m"
+
+# Model Validation
+model_validation:
+  performance_thresholds:
+    mae: 300.0  # Max MAE allowed

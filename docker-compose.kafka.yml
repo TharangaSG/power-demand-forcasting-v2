@@ -1,0 +1,155 @@
+version: '3.8'
+
+services:
+  # ==========================================
+  # KAFKA BROKER (KRaft mode - NO Zookeeper!)
+  # ==========================================
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka-broker
+    hostname: kafka
+    ports:
+      - "9092:9092"      # Internal container port
+      - "9094:9094"      # Host development port
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: 'broker,controller'
+      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@kafka:9093'
+      KAFKA_LISTENERS: 'PLAINTEXT://kafka:9092,CONTROLLER://kafka:9093,PLAINTEXT_HOST://0.0.0.0:9094'
+      KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:9094'
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT'
+      KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'
+      KAFKA_INTER_BROKER_LISTENER_NAME: 'PLAINTEXT'
+      CLUSTER_ID: 'power-demand-cluster'
+      KAFKA_LOG_DIRS: '/var/lib/kafka/data'
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    networks:
+      - power-demand-network
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "kafka:9092"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    command: >
+      bash -c "
+        if [ ! -f /var/lib/kafka/data/meta.properties ]; then
+          kafka-storage format -t power-demand-cluster -c /etc/kafka/kraft/server.properties
+        fi
+        /etc/confluent/docker/run
+      "
+
+  # ==========================================
+  # KAFKA UI (Web-based management)
+  # ==========================================
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    ports:
+      - "8090:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: power-demand
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      DYNAMIC_CONFIG_ENABLED: 'true'
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - power-demand-network
+
+  # ==========================================
+  # PRODUCER SERVICE
+  # ==========================================
+  producer:
+    image: power_demand_producer:latest
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.kafka-producer
+    container_name: kafka-producer
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      RUNNING_IN_DOCKER: 'true'
+    depends_on:
+      kafka:
+        condition: service_healthy
+    volumes:
+      - ./data:/app/data
+      - ./config.yaml:/app/config.yaml:ro
+    networks:
+      - power-demand-network
+    command: python producer_service.py --mode streaming --rate 5 --max-events 200
+
+  # ==========================================
+  # INFERENCE SERVICE (ML PREDICTIONS)
+  # ==========================================
+  inference:
+    image: power_demand_inference:latest
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.kafka-inference
+    container_name: kafka-inference
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      RUNNING_IN_DOCKER: 'true'
+      MLFLOW_TRACKING_URI: http://localhost:5001
+      RDS_HOST: ${RDS_HOST}
+      RDS_PORT: ${RDS_PORT:-5432}
+      RDS_DB_NAME: ${RDS_DB_NAME}
+      RDS_USERNAME: ${RDS_USERNAME}
+      RDS_PASSWORD: ${RDS_PASSWORD}
+      USE_SQLITE_FALLBACK: 'true'
+    depends_on:
+      kafka:
+        condition: service_healthy
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - ./models:/app/models
+      - ./data:/app/data
+    networks:
+      - power-demand-network
+    restart: unless-stopped
+
+  # ==========================================
+  # ANALYTICS SERVICE
+  # ==========================================
+  analytics:
+    image: power_demand_analytics:latest
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.kafka-analytics
+    container_name: kafka-analytics
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      RUNNING_IN_DOCKER: 'true'
+      RDS_HOST: ${RDS_HOST}
+      RDS_PORT: ${RDS_PORT:-5432}
+      RDS_DB_NAME: ${RDS_DB_NAME}
+      RDS_USERNAME: ${RDS_USERNAME}
+      RDS_PASSWORD: ${RDS_PASSWORD}
+      USE_SQLITE_FALLBACK: 'true'
+    depends_on:
+      kafka:
+        condition: service_healthy
+      inference:
+        condition: service_started
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - ./data:/app/data
+    networks:
+      - power-demand-network
+    restart: unless-stopped
+
+# ==========================================
+# VOLUMES & NETWORKS
+# ==========================================
+volumes:
+  kafka-data:
+    driver: local
+
+networks:
+  power-demand-network:
+    driver: bridge

@@ -1,0 +1,49 @@
+# Git
+.git
+.gitignore
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+.venv/
+pip-log.txt
+pip-delete-this-directory.txt
+.tox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*,cover
+.hypothesis/
+.pytest_cache/
+
+# MLflow & Experiments
+mlruns/
+lightning_logs/
+.comet*
+
+# Local Data and Models
+data/
+models/
+encoder/
+artifacts/
+reports/
+logs/
+*.db
+*.log
+
+# IDE & Configs
+.vscode/
+.idea/
+.env
+.env.*
+env.example
+README.md
+Makefile
+pyproject.toml

@@ -1,0 +1,55 @@
+name: Power Demand Prediction CI
+
+on:
+  push:
+    branches: [ main, develop, feature/** ]
+  pull_request:
+    branches: [ main, develop ]
+
+env:
+  PYTHON_VERSION: '3.10'
+
+jobs:
+  ci-validation:
+    name: Continuous Integration Validation
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v4
+      
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+        cache: 'pip'
+        
+    - name: Install Dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install .
+        pip install pytest pytest-cov scipy
+        
+    - name: Create Required Directories
+      run: |
+        mkdir -p data/raw data/transformed models logs reports
+        
+    - name: Run Data Preprocessing Pipeline
+      run: |
+        echo "📊 Executing data pipeline to collect and transform features..."
+        python pipelines/data_pipeline.py
+        
+    - name: Run Data Validation Tests
+      run: |
+        echo "🔍 Running data quality and validation tests..."
+        pytest tests/validate_data.py -v
+        
+    - name: Run Model Training Pipeline
+      run: |
+        echo "🎯 Running model training pipeline..."
+        python pipelines/training_pipeline.py
+        
+    - name: Run Model Validation Tests
+      run: |
+        echo "🔮 Running model performance and sanity validation..."
+        pytest tests/validate_model.py -v
